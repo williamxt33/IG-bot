@@ -14,7 +14,6 @@ function randomPublicReply(): string {
   return PUBLIC_REPLIES[Math.floor(Math.random() * PUBLIC_REPLIES.length)];
 }
 
-// ---- GET: webhook verification handshake ----
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const mode = searchParams.get("hub.mode");
@@ -27,13 +26,16 @@ export async function GET(req: NextRequest) {
   return new NextResponse("Forbidden", { status: 403 });
 }
 
-// ---- POST: incoming comment events ----
 export async function POST(req: NextRequest) {
   const body = await req.json();
+
+  // DEBUG: log the full raw payload so we can see exactly what Instagram sent
+  console.log("RAW PAYLOAD:", JSON.stringify(body, null, 2));
 
   try {
     for (const entry of body.entry ?? []) {
       for (const change of entry.changes ?? []) {
+        console.log("CHANGE FIELD:", change.field);
         if (change.field !== "comments") continue;
 
         const v = change.value;
@@ -43,20 +45,54 @@ export async function POST(req: NextRequest) {
         const mediaId: string | undefined = v?.media?.id;
         const parentId: string | undefined = v?.parent_id;
 
-        if (!commentId || !commentText || !mediaId) continue;
+        console.log("PARSED:", {
+          commentId,
+          commentText,
+          commenterId,
+          mediaId,
+          parentId,
+          IG_USER_ID,
+        });
 
-        if (commenterId && commenterId === IG_USER_ID) continue;
+        if (!commentId || !commentText || !mediaId) {
+          console.log("SKIP: missing commentId/commentText/mediaId");
+          continue;
+        }
 
-        if (parentId) continue;
+        if (commenterId && commenterId === IG_USER_ID) {
+          console.log("SKIP: comment is from our own account");
+          continue;
+        }
+
+        if (parentId) {
+          console.log("SKIP: comment has parent_id (is a reply)");
+          continue;
+        }
 
         const rule = VIDEOS[mediaId];
-        if (!rule) continue; 
+        console.log("RULE LOOKUP for mediaId", mediaId, ":", rule);
+        if (!rule) {
+          console.log("SKIP: no rule configured for this mediaId");
+          continue;
+        }
 
         const matched = rule.keywords.some((kw) =>
           commentText.toLowerCase().includes(kw.toLowerCase()),
         );
-        if (!matched) continue;
+        console.log(
+          "KEYWORD MATCH:",
+          matched,
+          "keywords:",
+          rule.keywords,
+          "text:",
+          commentText,
+        );
+        if (!matched) {
+          console.log("SKIP: no keyword matched");
+          continue;
+        }
 
+        console.log("MATCHED! Attempting reply + DM...");
         await replyToComment(commentId, randomPublicReply());
         await sendPrivateReply(commentId, rule.dm);
       }
@@ -68,8 +104,6 @@ export async function POST(req: NextRequest) {
   return new NextResponse("EVENT_RECEIVED", { status: 200 });
 }
 
-// ---- Graph API helpers ----
-
 async function replyToComment(commentId: string, message: string) {
   const res = await fetch(`${GRAPH_API_BASE}/${commentId}/replies`, {
     method: "POST",
@@ -79,12 +113,11 @@ async function replyToComment(commentId: string, message: string) {
     },
     body: JSON.stringify({ message }),
   });
-  if (!res.ok) console.error("Reply failed:", await res.text());
+  const text = await res.text();
+  console.log("REPLY RESPONSE:", res.status, text);
 }
 
 async function sendPrivateReply(commentId: string, message: string) {
-  // Instagram Login flow: DM goes through /<IG_ID>/messages,
-  // with the comment id as the recipient (opens a private reply thread)
   const res = await fetch(`${GRAPH_API_BASE}/${IG_USER_ID}/messages`, {
     method: "POST",
     headers: {
@@ -96,5 +129,6 @@ async function sendPrivateReply(commentId: string, message: string) {
       message: { text: message },
     }),
   });
-  if (!res.ok) console.error("DM failed:", await res.text());
+  const text = await res.text();
+  console.log("DM RESPONSE:", res.status, text);
 }
